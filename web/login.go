@@ -28,17 +28,25 @@ func (web *Web) loginPostHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	redirectUrl := r.URL.Query().Get("redirect")
+	if redirectUrl == "" {
+		redirectUrl = "/"
+	}
+
 	session := model.UserSession{Token: uuid.New().String(), Username: username, CreatedAt: time.Now()}
+	cookie := http.Cookie{Name: sessionTokenCookie, Value: session.Token}
+	if isTeamEStopDisplayUrl(redirectUrl) {
+		// A team E-stop display is left logged in all day, so its login survives browser restarts, but only for a
+		// limited time. Other logins are unchanged and last until the browser is closed.
+		session.ExpiresAt = session.CreatedAt.Add(teamEStopSessionDuration)
+		cookie.MaxAge = int(teamEStopSessionDuration.Seconds())
+	}
 	if err := web.arena.Database.CreateUserSession(&session); err != nil {
 		handleWebErr(w, err)
 		return
 	}
 
-	http.SetCookie(w, &http.Cookie{Name: sessionTokenCookie, Value: session.Token})
-	redirectUrl := r.URL.Query().Get("redirect")
-	if redirectUrl == "" {
-		redirectUrl = "/"
-	}
+	http.SetCookie(w, &cookie)
 	http.Redirect(w, r, redirectUrl, 303)
 }
 
@@ -79,6 +87,12 @@ func (web *Web) requestIsAdmin(r *http.Request) bool {
 	return session != nil && session.Username == adminUser
 }
 
+// Returns true if the given URL, from the login page's redirect, is a team E-stop display.
+func isTeamEStopDisplayUrl(rawUrl string) bool {
+	parsedUrl, err := url.Parse(rawUrl)
+	return err == nil && parsedUrl.Path == "/displays/team_estop"
+}
+
 // Returns the URL of the login page that redirects back to the given request's page after logging in.
 func loginUrl(r *http.Request) string {
 	redirect := r.URL.Path
@@ -96,6 +110,13 @@ func (web *Web) getUserSessionFromCookie(r *http.Request) *model.UserSession {
 	session, err := web.arena.Database.GetUserSessionByToken(token.Value)
 	if err != nil {
 		log.Printf("Failed to get user session by token: %v", err)
+	}
+	if session != nil && !session.ExpiresAt.IsZero() && time.Now().After(session.ExpiresAt) {
+		// Enforce the expiry on the server too, so that a copied or long-lived cookie stops working.
+		if err := web.arena.Database.DeleteUserSession(session.Id); err != nil {
+			log.Printf("Failed to delete expired user session: %v", err)
+		}
+		return nil
 	}
 	return session
 }
